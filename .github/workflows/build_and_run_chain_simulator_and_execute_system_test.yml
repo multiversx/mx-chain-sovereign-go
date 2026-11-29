@@ -17,10 +17,17 @@ permissions:
 
 jobs:
   build-and-test:
+    # Comment-triggered runs execute with this repository's secrets, so they are only
+    # accepted on pull requests and only from repository owners, members or collaborators.
     if: |
       github.event_name == 'pull_request' ||
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, 'Run Tests:')) ||
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        contains(github.event.comment.body, 'Run Tests:') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
 
     strategy:
       matrix:
@@ -37,66 +44,82 @@ jobs:
     steps:
       - name: Determine Target Branches
         id: target_branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          echo "CURRENT_BRANCH=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" >> $GITHUB_ENV
+          echo "CURRENT_BRANCH=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" >> "$GITHUB_ENV"
 
           # Default target branches based on the PR base branch
-          if [[ "${{ github.event.pull_request.base.ref }}" == "main" ]]; then
-            echo "MX_CHAIN_SIMULATOR_TARGET_BRANCH=feat/sovereign" >> $GITHUB_ENV
-            echo "MX_CHAIN_TESTING_SUITE_TARGET_BRANCH=main" >> $GITHUB_ENV
-          elif [[ "${{ github.event.pull_request.base.ref }}" == "master" ]]; then
-            echo "MX_CHAIN_SIMULATOR_TARGET_BRANCH=feat/sovereign" >> $GITHUB_ENV
-            echo "MX_CHAIN_TESTING_SUITE_TARGET_BRANCH=main" >> $GITHUB_ENV
+          if [[ "$BASE_REF" == "main" ]]; then
+            echo "MX_CHAIN_SIMULATOR_TARGET_BRANCH=feat/sovereign" >> "$GITHUB_ENV"
+            echo "MX_CHAIN_TESTING_SUITE_TARGET_BRANCH=main" >> "$GITHUB_ENV"
+          elif [[ "$BASE_REF" == "master" ]]; then
+            echo "MX_CHAIN_SIMULATOR_TARGET_BRANCH=feat/sovereign" >> "$GITHUB_ENV"
+            echo "MX_CHAIN_TESTING_SUITE_TARGET_BRANCH=main" >> "$GITHUB_ENV"
           else
-            echo "MX_CHAIN_SIMULATOR_TARGET_BRANCH=${{ github.event.pull_request.base.ref }}" >> $GITHUB_ENV
-            echo "MX_CHAIN_TESTING_SUITE_TARGET_BRANCH=${{ github.event.pull_request.base.ref }}" >> $GITHUB_ENV
+            echo "MX_CHAIN_SIMULATOR_TARGET_BRANCH=${BASE_REF}" >> "$GITHUB_ENV"
+            echo "MX_CHAIN_TESTING_SUITE_TARGET_BRANCH=${BASE_REF}" >> "$GITHUB_ENV"
           fi
 
           # Always set MX_CHAIN_SOVEREIGN_GO_TARGET_BRANCH based on the PR base branch
-          echo "MX_CHAIN_SOVEREIGN_GO_TARGET_BRANCH=${{ github.event.pull_request.base.ref }}" >> $GITHUB_ENV
+          echo "MX_CHAIN_SOVEREIGN_GO_TARGET_BRANCH=${BASE_REF}" >> "$GITHUB_ENV"
 
 
-      - name: Fetch and Parse Last Comment for Branches
+      - name: Parse Branch Overrides from Triggering Comment
         uses: actions/github-script@v7
-        id: fetch_and_parse_last_comment
+        id: parse_comment_overrides
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            // Get the latest comment
-            const comments = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-
-            const lastComment = comments.data.pop(); // Get the last comment
-
-            if (lastComment && lastComment.body.includes('Run Tests:')) {
-              const body = lastComment.body.trim();
-              core.setOutput('latest_comment', body);
-
-              // Parse the branches from the last comment
-              const simulatorBranchMatch = body.match(/mx-chain-simulator-go:\s*(\S+)/);
-              const testingSuiteBranchMatch = body.match(/mx-chain-testing-suite:\s*(\S+)/);
-
-              // Override the target branches if specified
-              if (simulatorBranchMatch) {
-                core.exportVariable('MX_CHAIN_SIMULATOR_TARGET_BRANCH', simulatorBranchMatch[1]);
-              }
-              if (testingSuiteBranchMatch) {
-                core.exportVariable('MX_CHAIN_TESTING_SUITE_TARGET_BRANCH', testingSuiteBranchMatch[1]);
-              }
-            } else {
-              core.info('The last comment does not contain "Run Tests:". Skipping branch override.');
+            // Only the comment that triggered this run is used. Other comments on the PR
+            // (which anyone can post) are never read.
+            if (context.eventName !== 'issue_comment') {
+              core.info('Not triggered by a comment. Using the default target branches.');
+              return;
             }
-      
+
+            const body = (context.payload.comment?.body || '').trim();
+            if (!body.includes('Run Tests:')) {
+              core.info('The comment does not contain "Run Tests:". Using the default target branches.');
+              return;
+            }
+
+            // Only plain branch names of the target repositories are accepted: no refs/
+            // prefix (e.g. refs/pull/<n>/head, which would check out fork code), no commit
+            // SHAs (fork commits can be fetched by SHA through the parent repository),
+            // no "..", no leading "-" and no shell or expression characters.
+            const isPlainBranchName = (name) =>
+              /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) &&
+              !/^[0-9a-f]{7,64}$/i.test(name) &&
+              !name.startsWith('refs/') &&
+              !name.startsWith('pull/') &&
+              !name.includes('..') &&
+              !name.endsWith('/') &&
+              !name.endsWith('.lock');
+
+            const overrides = {
+              MX_CHAIN_SIMULATOR_TARGET_BRANCH: body.match(/mx-chain-simulator-go:\s*(\S+)/),
+              MX_CHAIN_TESTING_SUITE_TARGET_BRANCH: body.match(/mx-chain-testing-suite:\s*(\S+)/),
+            };
+
+            for (const [envName, match] of Object.entries(overrides)) {
+              if (!match) {
+                continue;
+              }
+              if (!isPlainBranchName(match[1])) {
+                core.setFailed(`Rejected the ${envName} override: only plain branch names are allowed.`);
+                return;
+              }
+              core.exportVariable(envName, match[1]);
+            }
+
 
       - name: Print Target Branches
         run: |
-          echo "Current branch mx-chain-sovereign-go: ${{ env.CURRENT_BRANCH }}"
-          echo "mx-chain-sovereign-go target branch: ${{ env.MX_CHAIN_SOVEREIGN_GO_TARGET_BRANCH }}"
-          echo "mx-chain-simulator-go target branch: ${{ env.MX_CHAIN_SIMULATOR_TARGET_BRANCH }}"
-          echo "mx-chain-testing-suite target branch: ${{ env.MX_CHAIN_TESTING_SUITE_TARGET_BRANCH }}"
+          echo "Current branch mx-chain-sovereign-go: ${CURRENT_BRANCH}"
+          echo "mx-chain-sovereign-go target branch: ${MX_CHAIN_SOVEREIGN_GO_TARGET_BRANCH}"
+          echo "mx-chain-simulator-go target branch: ${MX_CHAIN_SIMULATOR_TARGET_BRANCH}"
+          echo "mx-chain-testing-suite target branch: ${MX_CHAIN_TESTING_SUITE_TARGET_BRANCH}"
 
       - name: Set up Go 1.20.7
         uses: actions/setup-go@v3
@@ -111,6 +134,7 @@ jobs:
           ref: ${{ github.head_ref }}
           fetch-depth: 0
           path: 'mx-chain-sovereign-go'
+          persist-credentials: false
 
       - name: Get Latest mx-chain-sovereign-go Commit Hash
         run: |
@@ -128,6 +152,7 @@ jobs:
           repository: 'multiversx/mx-chain-simulator-go'
           ref: ${{ env.MX_CHAIN_SIMULATOR_TARGET_BRANCH || github.event.pull_request.base.ref }}
           path: 'mx-chain-simulator-go'
+          persist-credentials: false
 
       - name: Set up Python 3.10
         uses: actions/setup-python@v2
@@ -138,7 +163,7 @@ jobs:
         run: |
           cd mx-chain-simulator-go
           pip install -r scripts/update-go-mod/requirements.txt
-          python scripts/update-go-mod/update-go-mod.py $LATEST_COMMIT_HASH
+          python scripts/update-go-mod/update-go-mod.py "$LATEST_COMMIT_HASH"
 
       - name: Run go build
         run: |
@@ -187,6 +212,8 @@ jobs:
       - name: Deploy Report to GitHub Pages
         if: always()
         id: deploy_report
+        env:
+          TESTER_GH_TOKEN: ${{ secrets.MVX_TESTER_GH_TOKEN }}
         run: |
           # Navigate to the mx-chain-testing-suite directory
           cd mx-chain-testing-suite
@@ -205,17 +232,17 @@ jobs:
             TIMESTAMP=$(date +'%d%m%Y-%H%M%S')
             echo "TIMESTAMP=$TIMESTAMP" >> $GITHUB_ENV
             REPORT_DIR="reports/${BRANCH_NAME}/${TIMESTAMP}"
-            mkdir -p $REPORT_DIR
+            mkdir -p "$REPORT_DIR"
 
             # Move the report into the new directory
-            cp ../reports/report.html $REPORT_DIR/index.html
+            cp ../reports/report.html "$REPORT_DIR/index.html"
 
             # Add and commit only the new report
-            git add $REPORT_DIR/index.html
+            git add "$REPORT_DIR/index.html"
             git commit -m "Deploy Test Report at $BRANCH_NAME/$TIMESTAMP"
 
             # Set remote URL with authentication token
-            git remote set-url origin https://x-access-token:${{ secrets.MVX_TESTER_GH_TOKEN }}@github.com/multiversx/mx-chain-testing-suite.git
+            git remote set-url origin "https://x-access-token:${TESTER_GH_TOKEN}@github.com/multiversx/mx-chain-testing-suite.git"
 
             # Push changes to the remote 'gh-pages' branch
             git push --force origin gh-pages
@@ -308,8 +335,8 @@ jobs:
       - name: Fail job if tests failed
         if: always()
         run: |
-          if [ "${{ env.PYTEST_EXIT_CODE }}" != "0" ]; then
-            echo "Tests failed with exit code ${{ env.PYTEST_EXIT_CODE }}"
+          if [ "${PYTEST_EXIT_CODE}" != "0" ]; then
+            echo "Tests failed with exit code ${PYTEST_EXIT_CODE}"
             exit 1
           else
             echo "Tests passed successfully."
